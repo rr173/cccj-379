@@ -28,6 +28,11 @@ class Seq:
             self._n += 1
             return "%s-%04d" % (self.prefix, self._n)
 
+    def restore(self, n: int) -> None:
+        """从快照恢复已发出的序号计数器，保证重启后不重复发号。"""
+        with self._lock:
+            self._n = max(self._n, int(n))
+
 
 @dataclass
 class FormulaRevision:
@@ -279,7 +284,7 @@ class Account:
 
 
 class Repository:
-    def __init__(self):
+    def __init__(self, state_path: Optional[str] = None):
         self.accounts: dict[str, Account] = {}
         self.submissions: dict[str, Submission] = {}
         self._sub = Seq("SUB")
@@ -291,6 +296,20 @@ class Repository:
         self._recheck = Seq("RC")
         self._pub = Seq("PUB")
         self.lock = threading.RLock()
+        # 持久化快照路径；None 表示纯内存（既有测试与临时场景）。
+        self.state_path = state_path
+        # 可注入时钟：返回带时区的 datetime；None 时用真实 UTC。
+        self.clock = None
+        # 实操考试轮次状态（延迟导入避免循环依赖）。
+        from .exam import ExamState
+        self.exam = ExamState()
+
+    def persist(self) -> None:
+        """把整个仓储（点评 + 排考）原子写入 state_path；未配置路径时无操作。"""
+        if not self.state_path:
+            return
+        from .persistence import save_repo
+        save_repo(self)
 
     # ---- 账号 ----
     def add_account(self, account_id: str, role: str, display: str) -> Account:

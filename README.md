@@ -8,10 +8,155 @@
 零依赖：Python 3.11+ 标准库。测试与样例都可直接运行。
 
 ```bash
-python3 -m unittest discover -s tests -v     # 44 个用例
-python3 examples/demo_flow.py                # 完整场景，打印每一步
-python3 -m app.server --demo --port 8000     # 载入演示数据并起 HTTP 服务
+python3 -m unittest discover -s tests -v     # 98 个用例（点评 47 + 排考 51）
+python3 examples/demo_flow.py                # 点评完整场景，打印每一步
+python3 examples/exam_flow.py                # 实操排考全流程（含重启续办），打印每一步
+python3 -m app.server --demo --port 8000     # 载入点评+排考演示数据并起 HTTP 服务
+python3 examples/exam_flow.py --serve --port 8000   # 只载入排考演示轮并起服务
 ```
+
+排考轮次的状态默认快照到 `data/state.json`（`--state` / `APP_STATE_FILE` 可改，
+`--no-state` 纯内存，`--reset` 重新播种）；**重启进程后自动从快照续办同一轮**。
+
+---
+
+## 本轮新增：线下实操考试排考（报名 → 候补 → 补位通知 → 确认考位）
+
+课程组用本服务已发布的成绩组织一轮线下实操考试。排考模块在 `app/exam.py`，
+持久化在 `app/persistence.py`，演示数据在 `app/exam_demo.py`，
+测试在 `tests/test_exam.py`（51 个用例，含分配算法与暴力枚举对拍、
+真实 socket 的 HTTP 端到端、并发确认、重启恢复）。
+
+### 规则与实现对照
+
+1. **开轮登记**：`POST /exam/rounds` 一次登记
+   * 可报名学员名单，每人的必需题项 `(submission, page, item)` 与分数线 `min_score`
+     （`page` 可省略，提交里只有一个含该题项的题页时自动定位）；
+   * 每场的 `start_at / end_at`（ISO 8601）、`desk`（工位）、`examiner`（考官）；
+   * 通知保留时长 `notice_ttl_seconds`（或 `notice_ttl_minutes`，默认 900 秒）。
+   名单里的学员账号不存在时自动开通（令牌沿用 `tok-<学员id>` 约定）。
+2. **资源冲突闸门**：同工位或同考官的场次区间按 `[start, end)` 判定重叠；
+   重叠一律 `409 resource_overlap`（响应里给出冲突资源与两场 id），
+   **首尾相接**（`a.end == b.start`）合法。每场容量 1，占用按“有效通知 + 已确认考位”
+   计算，天然不会超卖。
+3. **资格口径**：报名（以及每次补位/确认/对账）都取各指定题项
+   **当前未被替代的已发布成绩**（`superseded_by is None`，与复评新结果同一口径）
+   及其复评状态：成绩不存在 → `not_published`；有进行中复评工单 → `recheck_open`；
+   分数低于线 → `below_line`；全部通过才允许报名，否则 `409 not_eligible`
+   并带回每题的判定明细。
+4. **一份有效申请**：同一学员在同一轮有 `waiting/offered/confirmed` 申请时，
+   再次报名 → `409 application_exists`。申请被取消/通知过期/失格终止后可以重新报名，
+   但会拿到**新的受理序号**排到队尾；曾经确认过考位（含已结束）的轮次不能再报名。
+5. **学员偏好**：`POST /exam/rounds/{rid}/applications` 的 `preferences` 是有序
+   场次 id 列表；只校验属于本轮、不重复、非空；能否获选还要求该场在补位时
+   **尚未开始**且仍有剩余资源。
+6. **补位算法**（`exam.run_fill`，课程组 `POST .../fill`，每次补位一个原子批次）：
+   * 先做时间清理（到期/开考的未兑现通知失效）与资格对账；
+   * **保留**所有尚有效的 `offered` 通知与 `confirmed` 考位对应的场次；
+   * 从剩余、未开始的场次与 `waiting` 申请之间构造“学员→其填报偏好场次”的二分图，
+     用带层级元组代价的最小费用最大流求最优匹配，目标严格按题述次序：
+     ① 安排人数最多；② 人数相同时按报名受理顺序逐人优先让靠前学员入选
+     （字典序最大化入选向量）；③ 入选名单相同时按同一顺序逐人最小化偏好序号
+     （越靠前学员越先满足第一偏好）。`tests/test_exam.py` 用 300 组随机图与
+     暴力枚举对拍验证该最优性。
+   * 每个获选人生成一条 `NTF-` 通知（`issued_at + TTL = expires_at`），
+     申请转 `offered`；本批安排与剩余等待名单写入 `FILL-` 补位批次并出现在看板。
+7. **通知与确认**：通知在 TTL 内保留原场次（该场计入占用）；
+   到期（`notice_expired`）或场次开考（`session_started`）即失效，
+   申请同时结束为 `expired`。只有通知本人能 `POST /exam/notices/{nid}/confirm`：
+   * 首次确认生成 `CFM-` 确认记录，通知/申请转 `confirmed`，考位占用到该场结束；
+   * **对同一通知重试确认返回同一条确认记录及其当前状态**（`created:false`，HTTP 200），
+     即使该记录之后被取消/撤销/结束也原样返回当前状态；
+   * 通知已失效 → `409`（错误码带精确原因）；确认他人通知 → `403`。
+8. **取消**：学员可在开考前取消自己的 `waiting` 申请、`offered` 通知或
+   `confirmed` 考位（`POST /exam/applications/{aid}/cancel`，幂等）；
+   取消即释放场次，之后的补位可安排候补。开考后取消已确认考位 → `409 session_started`。
+9. **成绩/复评变更联动**：`publish`、`open_rechecks`、`resolve_recheck` 三个原有
+   成绩操作在落库后都会调用 `exam.reconcile_all`（同一把仓储锁内）：
+   * 必需成绩被新结果替代后分数线不再满足、或指定题项出现进行中复评 →
+     该学员的 `waiting` 申请、未兑现 `offered` 通知、以及**开考前**的
+     `confirmed` 考位全部置为 `terminated/revoked` 并释放场次；
+   * **开考后的成绩变化不撤销历史确认**（确认记录保留 `confirmed`，
+     场次结束后由清理转 `finished`）；
+   * 重新具备资格后必须重新报名排队；旧通知重试只会返回已撤销的旧确认记录，
+     不能用于新申请。
+10. **并发与持久化**：HTTP 层是 `ThreadingHTTPServer` + 进程内 `RLock`，
+    每个请求在同一把锁内完成处理并写一次 JSON 快照；确认幂等 + 锁串行化保证
+    并行确认/补位/成绩操作结果一致（测试含 8 线程同通知并发确认、
+    多通知并发确认与并发补位）。快照覆盖账号、点评对象图、复评工单与全部排考
+    记录及 id 序列计数器，原子 `临时文件+fsync+os.replace` 写入；重启后
+    状态与序号连续，过期通知保持终态，**不会重复分配或复活过期通知**
+    （`PersistenceRestartTest` 与 `RestartHTTPServerTest` 覆盖）。
+
+### 排考 HTTP 接口
+
+鉴权同样是 `Authorization: Bearer <token>`。课程组角色 `course`（审计用 `mock`
+同权）；报名/确认/取消/`/exam/my` 只接受 `student` 且只能操作本人记录。
+
+| 方法 | 路径 | 角色 | 说明 |
+|---|---|---|---|
+| POST | `/exam/rounds` | course/mock | 开轮：名单+分数线+场次+TTL，返回轮次配置 |
+| GET | `/exam/rounds` | 登录用户 | 轮次列表；课程组带进展计数，学员只带自己的状态 |
+| GET | `/exam/rounds/{rid}` | 登录用户 | 课程组=完整看板；学员=轮次配置+本人资格与申请；其他 staff=配置 |
+| GET | `/exam/rounds/{rid}/board` | course/mock | 课程组完整排考/候补/通知/确认/补位批次看板 |
+| GET | `/exam/rounds/{rid}/eligibility` | 学员本人 | 自己在本轮每题的资格明细 |
+| POST | `/exam/rounds/{rid}/applications` | student | 提交偏好 `{"preferences":[sid,...]}` |
+| POST | `/exam/rounds/{rid}/fill` | course/mock | 发起一次补位，返回本批安排与剩余等待 |
+| POST | `/exam/rounds/{rid}/reconcile` | course/mock | 手动触发时间清理+资格对账（一般自动执行） |
+| POST | `/exam/applications/{aid}/cancel` | 学员本人 | 开考前取消申请/通知/考位（幂等） |
+| POST | `/exam/notices/{nid}/confirm` | 学员本人 | 确认通知；重试返回同一确认记录 |
+| GET | `/exam/my` | student | 自己跨轮的全部申请、通知与考位 |
+
+演示服务令牌（`--demo` 或 `examples/exam_flow.py --serve` 播种）：
+`tok-course`；学员 `tok-stu-lin / tok-stu-wang / tok-stu-zhao / tok-stu-chen /
+tok-stu-zhou / tok-stu-wu / tok-stu-zheng`（`tok-stu-liu` 成绩不达标，用于演示
+报名被拒）；点评链路另有 `tok-rev-a / tok-rev-b / tok-lead-c / tok-mock-audit`。
+
+### 一段可复制的排考 curl
+
+先按前文把某学员的提交与题项发布出成绩（演示轮里这些数据已由 `--demo` 种好），
+然后：
+
+```bash
+H='-H Content-Type:application/json'
+A='-H Authorization:Bearer\ tok-course'
+S='-H Authorization:Bearer\ tok-stu-wang'
+
+# 课程组开轮（时间用 ISO 8601；同工位/考官重叠会 409）
+curl -s -X POST localhost:8000/exam/rounds $H $A -d '{
+  "title": "2026 秋实操考试", "notice_ttl_seconds": 1800,
+  "roster": [{
+    "student_id": "stu-wang", "display_name": "王同学",
+    "requirements": [
+      {"submission": "SUB-0002", "page": "PG-0001", "item": "q1", "min_score": 8},
+      {"submission": "SUB-0002", "page": "PG-0001", "item": "q2", "min_score": 8}]}],
+  "sessions": [
+    {"start_at": "2026-12-10T10:00:00+00:00", "end_at": "2026-12-10T10:45:00+00:00",
+     "desk": "DESK-1", "examiner": "EXAM-LI"},
+    {"start_at": "2026-12-10T10:45:00+00:00", "end_at": "2026-12-10T11:30:00+00:00",
+     "desk": "DESK-1", "examiner": "EXAM-ZHAO"}]}'
+# -> {"round":"RND-0001", "sessions":[{"id":"SES-0001",...},{"id":"SES-0002",...}]}
+
+# 学员查自己的资格并按偏好报名
+curl -s localhost:8000/exam/rounds/RND-0001/eligibility -H 'Authorization: Bearer tok-stu-wang'
+curl -s -X POST localhost:8000/exam/rounds/RND-0001/applications $H \
+  -H 'Authorization: Bearer tok-stu-wang' \
+  -d '{"preferences":["SES-0001","SES-0002"]}'
+
+# 课程组补位：返回 allocated（谁拿到哪场哪条通知）与 remaining_waiting
+curl -s -X POST localhost:8000/exam/rounds/RND-0001/fill $H $A -d '{}'
+
+# 学员确认通知（重试同一 nid 返回同一 confirmation）
+curl -s -X POST localhost:8000/exam/notices/NTF-0001/confirm $H \
+  -H 'Authorization: Bearer tok-stu-wang' -d '{}'
+
+# 课程组看全量排考与候补进展；学员只看自己
+curl -s localhost:8000/exam/rounds/RND-0001/board $A
+curl -s localhost:8000/exam/my -H 'Authorization: Bearer tok-stu-wang'
+```
+
+完整、带时间线与断言的剧本见 `examples/exam_flow.py`（直接跑会演示：资格拒绝、
+层级补位、幂等确认、取消释放、TTL 过期、复评失格撤销、重新报名、重启续办）。
 
 ---
 
@@ -175,21 +320,32 @@ curl -s localhost:8000/public/submissions/SUB-0002 \
 
 ```
 app/
-  identity.py   码点定位、规范化、稳定身份、区间相交
-  validity.py   版本差异、依据锚定、逐项冻结判定
-  grading.py    评分、裁决、发布闸门、定向复评、公开/评阅视图
+  identity.py    码点定位、规范化、稳定身份、区间相交
+  validity.py    版本差异、依据锚定、逐项冻结判定
+  grading.py     评分、裁决、发布闸门、定向复评、公开/评阅视图；成绩变更后触发排考对账
   submissions.py 提交、公式、题页与版本
-  store.py      内存仓储与领域对象
-  api.py        路由、鉴权、错误映射（http.server）
-  demo.py       完整演示场景（也被测试用作夹具）
-examples/demo_flow.py
-tests/test_rules.py
+  exam.py        实操轮次：建轮校验、资格口径、报名、层级补位匹配、通知/确认、
+                 取消、时间清理、资格对账、看板与学员视图
+  persistence.py 整仓 JSON 快照（类型标签编解码、原子写、重启恢复、序列计数器）
+  exam_demo.py   多学员已发布成绩 + 演示轮次播种（server --demo 与样例 --serve 复用）
+  store.py       仓储与领域对象（含 state_path/clock 挂钩）
+  api.py         路由、鉴权、错误映射（http.server）；每个请求后落快照
+  demo.py        点评完整演示场景（也被测试用作夹具）
+  server.py      启动入口（--demo/--exam-demo/--state/--no-state/--reset）
+examples/demo_flow.py      点评完整场景
+examples/exam_flow.py      排考全流程剧本（含重启续办）与 --serve HTTP 样例
+tests/test_rules.py        点评 47 个用例
+tests/test_exam.py         排考 51 个用例（算法对拍、HTTP、并发、重启）
 ```
 
 ## 已知边界与取舍
 
-* **存储为内存**：进程重启即清空；接生产需要一个仓储实现替换 `Repository`，
-  并对发布加持久化事务。
+* **持久化为 JSON 快照**：默认 `data/state.json`，每个 HTTP 请求在仓储锁内原子写一次；
+  重启即从快照恢复全部点评与排考记录。它适合单进程内网演示与联调；多进程/多副本
+  部署需要换成带事务的数据库仓储（`Repository` 的领域接口与 `persistence.py` 的
+  编解码可作为迁移参照）。
+* **服务为单进程 `ThreadingHTTPServer`**：所有请求经同一把 `RLock` 串行处理，
+  因此并行确认/补位/成绩操作结果一致、确认天然幂等；无 TLS、无限流。
 * **“依据”完全依赖评阅员显式给出的片段**（basis 与扣项位置）。系统不去猜测
   评阅员“其实看过”哪些字。没有把某段话写进依据，就不会因为它被改而冻结评分。
 * **纯插入**只有落在依据片段**内部**才冻结；贴在两端不算碰到这段文字
@@ -197,4 +353,6 @@ tests/test_rules.py
 * **同一评阅员的多份评分取最新一份**计入支撑，其余留档。
 * 复评的支撑校验只认“在工单记录的材料版本上仍有效”的评分与绑定该版本的裁决；
   若之后又改回原文字，也不自动复活工单开单时已判冻结的评分。
+* 排考时间判定使用带时区的 ISO 时钟；测试可在 `repo.clock` 注入固定时钟，
+  生产使用真实 UTC。TTL 与场次开考/结束按同一时钟判定，重启不改变通知终态。
 * HTTP 层是单进程 `ThreadingHTTPServer`，无 TLS、无限流，仅供演示与内网联调。

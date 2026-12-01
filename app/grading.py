@@ -383,7 +383,18 @@ def publish(repo: Repository, principal: Principal, sid: str,
             sub.results[result.id] = result
             pub.result_ids.append(result.id)
         sub.publications.append(pub)
+        _exam_reconcile(repo)
         return pub
+
+
+def _exam_reconcile(repo: Repository) -> None:
+    """成绩/复评状态变更后，同步终止实操轮次中失去资格的申请/通知/考位。
+
+    惰性导入避免 app.exam 与本模块之间的循环导入；调用方已持有 repo.lock
+    （RLock 可重入），对账在同一把锁内完成，与并发的确认/补位串行一致。
+    """
+    from . import exam
+    exam.reconcile_all(repo)
 
 
 def _support_message(decision: ItemDecision) -> str:
@@ -473,6 +484,7 @@ def open_rechecks(repo: Repository, principal: Principal, sid: str,
                                "已发布题页出现新版本", evidence, "open", now())
             sub.rechecks[case.id] = case
             out.append(case)
+        _exam_reconcile(repo)
         return out
 
 
@@ -550,6 +562,7 @@ def resolve_recheck(repo: Repository, principal: Principal, sid: str, case_id: s
                          "materials": dict(materials),
                          "adjudication": adj.id if adj else None,
                          "result": result.id, "at": now(), "by": principal.id}
+        _exam_reconcile(repo)
         return {"recheck": case, "result": result}
 
 

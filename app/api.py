@@ -11,8 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
-from . import grading, submissions
-from .errors import ApiError, bad_request, unauthorized
+from . import exam, grading, submissions
+from .errors import ApiError, bad_request, forbidden, unauthorized
 from .model import Principal
 from .store import Repository
 
@@ -148,6 +148,72 @@ def build_router() -> Router:
         return 200, grading.reviewer_view(repo, p, params["sid"], params["pid"],
                                           body.get("version"))
 
+    # ------------------------------------------------------------ 实操排考轮次
+
+    def exam_create_round(repo, p, params, body):
+        rnd = exam.create_round(repo, p, body)
+        return 201, {"round": rnd.id, **exam.round_public_view(repo, rnd)}
+
+    def exam_list_rounds(repo, p, params, body):
+        return 200, {"rounds": exam.list_round_summaries(repo, p)}
+
+    def exam_get_round(repo, p, params, body):
+        rnd = exam._get_round(repo.exam, params["rid"])
+        if p.role in exam._COURSE_ROLES:
+            return 200, exam.round_board(repo, rnd)
+        if p.role == "student":
+            return 200, exam.student_round_view(repo, p, rnd)
+        # 评阅员/首席等 staff：只看轮次配置，不看他人进展。
+        return 200, {"viewer": p.role, **exam.round_public_view(repo, rnd)}
+
+    def exam_round_board(repo, p, params, body):
+        rnd = exam._get_round(repo.exam, params["rid"])
+        if p.role not in exam._COURSE_ROLES:
+            raise forbidden("只有课程组可以查看完整排考进展")
+        return 200, exam.round_board(repo, rnd)
+
+    def exam_eligibility(repo, p, params, body):
+        rnd = exam._get_round(repo.exam, params["rid"])
+        if p.role != "student":
+            raise forbidden("资格视图只对学员本人开放")
+        entry = rnd.roster.get(p.id)
+        if entry is None:
+            raise forbidden("你不在本轮报名名单中")
+        return 200, {"round": rnd.id, "student": p.id,
+                      "eligibility": exam.evaluate_entry(repo, entry)}
+
+    def exam_apply(repo, p, params, body):
+        app = exam.submit_application(repo, p, params["rid"],
+                                      body.get("preferences", body.get("session_ids")))
+        return 201, {"application": app.id, "status": app.status,
+                     "accept_seq": app.accept_seq,
+                     "view": exam.application_view(app, repo)}
+
+    def exam_cancel(repo, p, params, body):
+        app = exam.cancel_application(repo, p, params["aid"])
+        return 200, {"application": app.id, "status": app.status,
+                     "view": exam.application_view(app, repo)}
+
+    def exam_confirm(repo, p, params, body):
+        notice, conf, created = exam.confirm_notice(repo, p, params["nid"])
+        return (201 if created else 200), {
+            "notice": exam.notice_view(notice),
+            "confirmation": exam.confirmation_view(conf),
+            "created": created,
+        }
+
+    def exam_fill(repo, p, params, body):
+        batch, summary = exam.run_fill(repo, p, params["rid"])
+        return 201, summary
+
+    def exam_my(repo, p, params, body):
+        return 200, exam.my_exam_view(repo, p)
+
+    def exam_reconcile(repo, p, params, body):
+        if p.role not in exam._COURSE_ROLES:
+            raise forbidden("只有课程组可以触发对账")
+        return 200, exam.reconcile_all(repo)
+
     r.add("POST", "/submissions", create_submission)
     r.add("GET", "/submissions/{sid}", get_submission)
     r.add("POST", "/submissions/{sid}/formulas", post_formula)
@@ -162,6 +228,31 @@ def build_router() -> Router:
     r.add("POST", "/submissions/{sid}/rechecks/{cid}/decision", post_recheck_resolve)
     r.add("GET", "/public/submissions/{sid}", get_public)
     r.add("GET", "/submissions/{sid}/pages/{pid}/review-text", get_review_text)
+
+    r.add("POST", "/exam/rounds", exam_create_round)
+    r.add("GET", "/exam/rounds", exam_list_rounds)
+    r.add("GET", "/exam/rounds/{rid}", exam_get_round)
+    r.add("GET", "/exam/rounds/{rid}/board", exam_round_board)
+    r.add("GET", "/exam/rounds/{rid}/eligibility", exam_eligibility)
+    r.add("POST", "/exam/rounds/{rid}/applications", exam_apply)
+    r.add("POST", "/exam/rounds/{rid}/fill", exam_fill)
+    r.add("POST", "/exam/rounds/{rid}/reconcile", exam_reconcile)
+    r.add("POST", "/exam/applications/{aid}/cancel", exam_cancel)
+    r.add("POST", "/exam/notices/{nid}/confirm", exam_confirm)
+    r.add("GET", "/exam/my", exam_my)
+
+    # 简短别名路径（同一套处理器），方便不使用 /exam 前缀的调用方。
+    r.add("POST", "/rounds", exam_create_round)
+    r.add("GET", "/rounds", exam_list_rounds)
+    r.add("GET", "/rounds/{rid}", exam_get_round)
+    r.add("GET", "/rounds/{rid}/board", exam_round_board)
+    r.add("GET", "/rounds/{rid}/eligibility", exam_eligibility)
+    r.add("POST", "/rounds/{rid}/applications", exam_apply)
+    r.add("POST", "/rounds/{rid}/fill", exam_fill)
+    r.add("POST", "/rounds/{rid}/reconcile", exam_reconcile)
+    r.add("POST", "/applications/{aid}/cancel", exam_cancel)
+    r.add("POST", "/notices/{nid}/confirm", exam_confirm)
+    r.add("GET", "/my/rounds", exam_my)
     return r
 
 
@@ -188,7 +279,11 @@ class App:
         body = dict(payload or {})
         body.update({k: v[0] for k, v in query.items() if v})
         with self.repo.lock:
-            return handler(self.repo, self.principal(headers), params, body)
+            result = handler(self.repo, self.principal(headers), params, body)
+            # 每个请求在同一把锁内落一次快照：重启后可从最后一个一致状态续办。
+            if getattr(self.repo, "state_path", None):
+                self.repo.persist()
+            return result
 
     def handler_class(self):
         app = self
