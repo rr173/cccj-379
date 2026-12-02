@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
-from . import exam, grading, submissions
+from . import exam, grading, handover, submissions
 from .errors import ApiError, bad_request, forbidden, unauthorized
 from .model import Principal
 from .store import Repository
@@ -214,6 +214,60 @@ def build_router() -> Router:
             raise forbidden("只有课程组可以触发对账")
         return 200, exam.reconcile_all(repo)
 
+    # ------------------------------------------------------------ 交卷对账 / 送评交接
+
+    def upload_records(repo, p, params, body):
+        batch = handover.submit_records(repo, p, params["rid"], body)
+        return 201, {"batch": batch.id, "status": "accepted",
+                     "round": batch.round_id, "source": batch.source,
+                     "accepted": batch.accepted,
+                     "duplicates": batch.duplicates,
+                     "record_count": batch.record_count}
+
+    def get_records(repo, p, params, body):
+        return 200, handover.list_records(repo, p, params["rid"],
+                                          body.get("source"))
+
+    def get_reconciliation(repo, p, params, body):
+        return 200, handover.reconcile(repo, p, params["rid"])
+
+    def post_handover(repo, p, params, body):
+        ho, created = handover.create_handover(repo, p, params["rid"], body)
+        return (201 if created else 200), {
+            "handover": ho.id, "created": created, "status": ho.status,
+            "view": handover.handover_view(repo, p, ho)}
+
+    def list_handovers(repo, p, params, body):
+        return 200, handover.list_handovers(
+            repo, p, body.get("round"), handover._as_bool(body.get("mine")))
+
+    def get_handover(repo, p, params, body):
+        ho = handover._get_handover(repo, params["hid"])
+        handover.refresh_handovers(repo)
+        return 200, handover.handover_view(repo, p, ho)
+
+    def sign_handover(repo, p, params, body):
+        ho, created = handover.sign_handover(repo, p, params["hid"])
+        return (201 if created else 200), {
+            "handover": ho.id, "created": created,
+            "receipt": handover._receipt(ho)}
+
+    def withdraw_handover(repo, p, params, body):
+        ho = handover.withdraw_handover(repo, p, params["hid"],
+                                        body.get("reason", ""))
+        return 200, {"handover": ho.id, "status": ho.status,
+                     "view": handover.handover_view(repo, p, ho)}
+
+    def return_handover(repo, p, params, body):
+        ho = handover.return_handover(repo, p, params["hid"],
+                                      body.get("reason", ""))
+        return 200, {"handover": ho.id, "status": ho.status,
+                     "receipt": handover._receipt(ho)}
+
+    def my_handovers(repo, p, params, body):
+        return 200, handover.list_handovers(repo, p, body.get("round"),
+                                            mine=True)
+
     r.add("POST", "/submissions", create_submission)
     r.add("GET", "/submissions/{sid}", get_submission)
     r.add("POST", "/submissions/{sid}/formulas", post_formula)
@@ -240,6 +294,17 @@ def build_router() -> Router:
     r.add("POST", "/exam/applications/{aid}/cancel", exam_cancel)
     r.add("POST", "/exam/notices/{nid}/confirm", exam_confirm)
     r.add("GET", "/exam/my", exam_my)
+    # 交卷对账与送评交接
+    r.add("POST", "/exam/rounds/{rid}/records", upload_records)
+    r.add("GET", "/exam/rounds/{rid}/records", get_records)
+    r.add("GET", "/exam/rounds/{rid}/reconciliation", get_reconciliation)
+    r.add("POST", "/exam/rounds/{rid}/handovers", post_handover)
+    r.add("GET", "/exam/handovers", list_handovers)
+    r.add("GET", "/exam/handovers/{hid}", get_handover)
+    r.add("POST", "/exam/handovers/{hid}/sign", sign_handover)
+    r.add("POST", "/exam/handovers/{hid}/withdraw", withdraw_handover)
+    r.add("POST", "/exam/handovers/{hid}/return", return_handover)
+    r.add("GET", "/exam/my/handovers", my_handovers)
 
     # 简短别名路径（同一套处理器），方便不使用 /exam 前缀的调用方。
     r.add("POST", "/rounds", exam_create_round)

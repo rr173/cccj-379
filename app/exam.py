@@ -201,6 +201,9 @@ class ExamRound:
     sessions: dict[str, Session] = field(default_factory=dict)
     accept_counter: int = 0
     status: str = ROUND_ACTIVE
+    # 交卷对账/送评交接的三类工作人员：监考上传员、收卷上传员、评分组接收人。
+    # 三者使用现有 staff 账号，且同轮互不相同。
+    handover_staff: dict[str, str] = field(default_factory=dict)
 
     def next_accept_seq(self) -> int:
         self.accept_counter += 1
@@ -216,12 +219,19 @@ class ExamState:
         self.notices: dict[str, Notice] = {}
         self.confirmations: dict[str, Confirmation] = {}
         self.fill_batches: dict[str, FillBatch] = {}
+        # 交卷对账与送评交接（app.handover）：来源修订、上传批次、交接单。
+        self.records: dict[str, object] = {}
+        self.record_batches: dict[str, object] = {}
+        self.handovers: dict[str, object] = {}
         self.round_seq = Seq("RND")
         self.session_seq = Seq("SES")
         self.app_seq = Seq("APP")
         self.notice_seq = Seq("NTF")
         self.conf_seq = Seq("CFM")
         self.fill_seq = Seq("FILL")
+        self.record_seq = Seq("REC")
+        self.record_batch_seq = Seq("REB")
+        self.handover_seq = Seq("HAND")
 
 
 # ---------------------------------------------------------------- 时间工具
@@ -462,6 +472,26 @@ def validate_session_resources(sessions: list[Session]) -> None:
                         sessions=[a.id, b.id])
 
 
+# ---------------------------------------------------------------- 交卷对账/送评交接
+
+
+def round_reconciliation(repo: Repository, principal: Principal,
+                         round_id: str) -> dict:
+    """教务查看本轮逐人交卷对账（能否送评、采用的来源修订、阻塞原因）。"""
+    from . import handover
+    return handover.reconcile(repo, principal, round_id)
+
+
+def board_handover_view(repo: Repository, rnd: ExamRound) -> dict:
+    from . import handover
+    handover.refresh_handovers(repo)
+    items = sorted((ho for ho in repo.exam.handovers.values()
+                    if ho.round_id == rnd.id), key=lambda h: (h.created_at, h.id))
+    return {"handover_staff": dict(getattr(rnd, "handover_staff", {}) or {}),
+            "handover_counts": handover._handover_counts(items),
+            "handovers": [ho.as_dict() for ho in items]}
+
+
 # ---------------------------------------------------------------- 建轮 / 列表
 
 
@@ -523,6 +553,12 @@ def create_round(repo: Repository, principal: Principal, payload: dict) -> ExamR
         validate_session_resources(sessions)
         for s in sessions:
             rnd.sessions[s.id] = s
+
+        # 交卷对账/送评交接的工作人员（可选；不登记则不启用交接）。
+        from .handover import parse_upload_staff, validate_upload_staff
+        staff = parse_upload_staff(payload)
+        if staff:
+            rnd.handover_staff = validate_upload_staff(repo, staff)
 
         state.rounds[rnd.id] = rnd
         return rnd
@@ -1139,6 +1175,7 @@ def round_public_view(repo: Repository, rnd: ExamRound) -> dict:
         "id": rnd.id, "title": rnd.title, "status": rnd.status,
         "notice_ttl_seconds": rnd.notice_ttl_seconds,
         "created_at": rnd.created_at, "created_by": rnd.created_by,
+        "handover_staff": dict(getattr(rnd, "handover_staff", {}) or {}),
         "sessions": [session_view(s, holds) for s in sorted(
             rnd.sessions.values(), key=lambda x: x.start_dt)],
         "roster": [rnd.roster[s].as_dict() for s in sorted(rnd.roster)],
@@ -1191,6 +1228,7 @@ def round_board(repo: Repository, rnd: ExamRound) -> dict:
         "notices": [notice_view(n) for n in notices],
         "confirmations": [confirmation_view(c) for c in confs],
         "fill_batches": [b.as_dict() for b in batches],
+        **board_handover_view(repo, rnd),
     }
 
 

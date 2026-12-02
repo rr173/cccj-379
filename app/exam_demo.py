@@ -19,6 +19,13 @@ COURSE = Principal("course", "course")
 REV_A = Principal("rev-a", "reviewer")
 REV_B = Principal("rev-b", "reviewer")
 
+# 交卷对账/送评交接的三类工作人员（沿用现有 staff 角色，令牌 tok-<id>）。
+HANDOVER_STAFF = {
+    "monitor_uploader": "rev-a",       # 监考上传员
+    "collection_uploader": "rev-b",    # 收卷上传员
+    "grading_receiver": "lead-c",      # 评分组接收人
+}
+
 
 def seed_published_student(repo: Repository, student_id: str,
                           q1: float = 8.0, q2: float = 7.0,
@@ -72,8 +79,12 @@ def _iso(dt: datetime) -> str:
 
 
 def build_exam_demo(repo: Repository, *, with_fill: bool = True,
-                    ttl_seconds: int = 3600) -> dict:
-    """种入一个 8 人名单、6 场候选场次的轮次；可选立即跑一次补位并确认一席。"""
+                    ttl_seconds: int = 3600, with_handover: bool = True) -> dict:
+    """种入一个 8 人名单、6 场候选场次的轮次；可选立即跑一次补位并确认一席。
+
+    ``with_handover`` 还会建两名说上传员与一名评分组接收人账号，并给一轮
+    “已结束”的交接演示（另一轮，场次在过去），便于直接体验交卷对账与签收。
+    """
     lin_sub, lin_page = _lin_submission(repo)
 
     # 其余学员（liu 的题 2 故意不达标，用于演示报名被拒）。
@@ -140,6 +151,7 @@ def build_exam_demo(repo: Repository, *, with_fill: bool = True,
         "title": "2026 秋 · 建筑设计实操考试（演示轮）",
         "notice_ttl_seconds": ttl_seconds,
         "roster": roster, "sessions": sessions,
+        "handover_staff": HANDOVER_STAFF if with_handover else {},
     })
 
     # 受理顺序即报名顺序；liu 资格不达标，报名应被拒（样例里保留这次失败记录）。
@@ -183,7 +195,7 @@ def build_exam_demo(repo: Repository, *, with_fill: bool = True,
                               "confirmation": conf.id if conf else None,
                               "session": alloc.session_id})
 
-    return {
+    info = {
         "round": rnd.id,
         "title": rnd.title,
         "state_path": getattr(repo, "state_path", None),
@@ -197,4 +209,101 @@ def build_exam_demo(repo: Repository, *, with_fill: bool = True,
         "rejected": rejected,
         "fill": fill_summary,
         "confirmed": confirmed,
+    }
+    if with_handover:
+        info["handover"] = _seed_finished_handover_round(repo)
+    return info
+
+
+def _seed_finished_handover_round(repo: Repository) -> dict:
+    """再造一轮“已结束”的实操考试，并补上传来源记录，供交卷对账/交接演示。
+
+    时间线全部落在过去（相对种子时时钟），因此场次都已结束、确认记录都已
+    finished，可以直接对账、发起交接与签收。五名学员的卷袋分别对应：
+    lin 完整可送评；wang 与 chen 用了同一条码 → 两条都要等更正；
+    zhao 缺签到 → 阻塞；wu 签到晚于收卷 → 阻塞。
+    """
+    from . import handover
+
+    seeds = [("stu-lin", "林同学", 9.0, 9.0), ("stu-wang", "王同学", 8.0, 8.0),
+             ("stu-zhao", "赵同学", 8.0, 8.0), ("stu-chen", "陈同学", 8.0, 8.0),
+             ("stu-wu", "吴同学", 8.0, 8.0)]
+    now = datetime.now(timezone.utc)
+    base = (now - timedelta(hours=6)).replace(minute=0, second=0, microsecond=0)
+
+    def t(minutes: int) -> str:
+        return _iso(base + timedelta(minutes=minutes))
+
+    roster, sessions = [], []
+    pages: dict[str, tuple] = {}
+    for sid, name, q1, q2 in seeds:
+        sub, page = seed_published_student(repo, sid, q1, q2, name)
+        pages[sid] = (sub.id, page.id)
+        roster.append({"student_id": sid, "display_name": name,
+                       "requirements": [
+                           {"submission": sub.id, "page": page.id, "item": item,
+                            "min_score": 8} for item in ("q1", "q2")]})
+    # 五场同时进行（考官/工位各不同）。
+    for i, desk in enumerate(("DESK-A", "DESK-B", "DESK-C", "DESK-D", "DESK-E")):
+        sessions.append({"start_at": t(0), "end_at": t(60), "desk": desk,
+                         "examiner": "EXAM-%d" % (i + 1),
+                         "label": "已结束 · %s" % desk})
+    rnd = exam.create_round(repo, COURSE, {
+        "title": "2026 秋 · 实操考试（已结束 · 交卷演示轮）",
+        "notice_ttl_seconds": 3600, "roster": roster, "sessions": sessions,
+        "handover_staff": HANDOVER_STAFF})
+    ordered = list(rnd.sessions.values())
+    apps = {}
+    for i, (sid, *_rest) in enumerate(seeds):
+        apps[sid] = exam.submit_application(
+            repo, Principal(sid, "student", repo.accounts[sid].display_name),
+            rnd.id, [ordered[i].id]).id
+    # 通知 TTL 已过期，直接把申请/通知推进到可确认状态再确认：用注入的补位
+    # 会造成“开考即失效”，因此这里按历史事件补写通知与确认记录。
+    confirmations = {}
+    at = t(-10)
+    for i, (sid, *_rest) in enumerate(seeds):
+        app = repo.exam.applications[apps[sid]]
+        notice = exam.Notice(repo.exam.notice_seq.next(), rnd.id, app.id, sid,
+                             ordered[i].id, 0, at, t(0), exam.NOTICE_CONFIRMED)
+        conf = exam.Confirmation(repo.exam.conf_seq.next(), notice.id, rnd.id,
+                                 app.id, sid, ordered[i].id, t(1),
+                                 exam.CONF_FINISHED)
+        repo.exam.notices[notice.id] = notice
+        repo.exam.confirmations[conf.id] = conf
+        notice.confirmation_id = conf.id
+        app.status = exam.APP_CONFIRMED
+        app.current_notice_id = notice.id
+        app.updated_at = t(1)
+        confirmations[sid] = conf.id
+
+    monitor = Principal(HANDOVER_STAFF["monitor_uploader"], "reviewer")
+    collector = Principal(HANDOVER_STAFF["collection_uploader"], "reviewer")
+    handover.submit_records(repo, monitor, rnd.id, {"source": "monitor", "records": [
+        {"confirmation": confirmations["stu-lin"], "revision": 1,
+         "checked_in_at": t(5)},
+        {"confirmation": confirmations["stu-wang"], "revision": 1,
+         "checked_in_at": t(6)},
+        {"confirmation": confirmations["stu-chen"], "revision": 1,
+         "checked_in_at": t(7)},
+        {"confirmation": confirmations["stu-wu"], "revision": 1,
+         "checked_in_at": t(52)},
+    ]})
+    handover.submit_records(repo, collector, rnd.id, {"source": "collection",
+                                                      "records": [
+        {"confirmation": confirmations["stu-lin"], "revision": 1,
+         "barcode": "BAG-LIN-01", "collected_at": t(58)},
+        {"confirmation": confirmations["stu-wang"], "revision": 1,
+         "barcode": "BAG-DUP-09", "collected_at": t(59)},
+        {"confirmation": confirmations["stu-chen"], "revision": 1,
+         "barcode": "BAG-DUP-09", "collected_at": t(59)},
+        {"confirmation": confirmations["stu-wu"], "revision": 1,
+         "barcode": "BAG-WU-05", "collected_at": t(50)},
+    ]})
+    return {
+        "round": rnd.id, "title": rnd.title,
+        "confirmations": confirmations,
+        "monitor_token": "tok-" + HANDOVER_STAFF["monitor_uploader"],
+        "collection_token": "tok-" + HANDOVER_STAFF["collection_uploader"],
+        "receiver_token": "tok-" + HANDOVER_STAFF["grading_receiver"],
     }

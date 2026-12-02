@@ -8,11 +8,13 @@
 零依赖：Python 3.11+ 标准库。测试与样例都可直接运行。
 
 ```bash
-python3 -m unittest discover -s tests -v     # 98 个用例（点评 47 + 排考 51）
+python3 -m unittest discover -s tests -v     # 133 个用例（点评 47 + 排考 51 + 交接 35）
 python3 examples/demo_flow.py                # 点评完整场景，打印每一步
 python3 examples/exam_flow.py                # 实操排考全流程（含重启续办），打印每一步
-python3 -m app.server --demo --port 8000     # 载入点评+排考演示数据并起 HTTP 服务
+python3 examples/handover_flow.py            # 交卷对账 → 送评交接 → 签收/撤回/退回
+python3 -m app.server --demo --port 8000     # 载入点评+排考+交卷演示数据并起 HTTP 服务
 python3 examples/exam_flow.py --serve --port 8000   # 只载入排考演示轮并起服务
+python3 examples/handover_flow.py --serve --port 8000  # 只载入交卷演示轮并起服务
 ```
 
 排考轮次的状态默认快照到 `data/state.json`（`--state` / `APP_STATE_FILE` 可改，
@@ -20,7 +22,7 @@ python3 examples/exam_flow.py --serve --port 8000   # 只载入排考演示轮�
 
 ---
 
-## 本轮新增：线下实操考试排考（报名 → 候补 → 补位通知 → 确认考位）
+## 线下实操考试排考（报名 → 候补 → 补位通知 → 确认考位）
 
 课程组用本服务已发布的成绩组织一轮线下实操考试。排考模块在 `app/exam.py`，
 持久化在 `app/persistence.py`，演示数据在 `app/exam_demo.py`，
@@ -107,6 +109,8 @@ python3 examples/exam_flow.py --serve --port 8000   # 只载入排考演示轮�
 | POST | `/exam/notices/{nid}/confirm` | 学员本人 | 确认通知；重试返回同一确认记录 |
 | GET | `/exam/my` | student | 自己跨轮的全部申请、通知与考位 |
 
+交卷对账与送评交接另有 10 个接口，见下文“交接 HTTP 接口”。
+
 演示服务令牌（`--demo` 或 `examples/exam_flow.py --serve` 播种）：
 `tok-course`；学员 `tok-stu-lin / tok-stu-wang / tok-stu-zhao / tok-stu-chen /
 tok-stu-zhou / tok-stu-wu / tok-stu-zheng`（`tok-stu-liu` 成绩不达标，用于演示
@@ -157,6 +161,122 @@ curl -s localhost:8000/exam/my -H 'Authorization: Bearer tok-stu-wang'
 
 完整、带时间线与断言的剧本见 `examples/exam_flow.py`（直接跑会演示：资格拒绝、
 层级补位、幂等确认、取消释放、TTL 过期、复评失格撤销、重新报名、重启续办）。
+
+---
+
+## 交卷对账与送评交接（补传 → 对账 → 交接单 → 签收/退回）
+
+实操考试结束后，教务要把现场纸质答卷按批交给评分组。监考端和收卷扫描端可能
+离线，记录会晚到、重传或更正。交接模块在 `app/handover.py`，随排考轮次一起
+持久化，样例在 `examples/handover_flow.py`，测试在 `tests/test_handover.py`
+（35 个用例，含并发、重启与真实 socket 的 HTTP 端到端）。
+
+开轮时通过 `handover_staff` 指定本轮三名工作人员（沿用现有 staff 账号，且必须
+互不相同）：
+
+```json
+"handover_staff": {
+  "monitor_uploader": "rev-a",     // 监考上传员
+  "collection_uploader": "rev-b",  // 收卷上传员
+  "grading_receiver": "lead-c"     // 评分组接收人
+}
+```
+
+### 规则与实现对照
+
+1. **来源记录**：每条记录以 `(本轮考位确认号, 来源, 来源内递增修订号)` 标识。
+   `monitor` 记 `checked_in_at` 或 `absent:true`；`collection` 记
+   `barcode + collected_at`，或用 `status:"retracted"` 撤销。上传按批原子生效：
+   只有 `monitor_uploader` 能传监考来源、`collection_uploader` 能传收卷来源。
+2. **只收已结束的考位**：确认记录必须是 `confirmed`/`finished`，且场次结束时刻
+   已到。未知确认号、别的轮次、已取消/撤销的确认号都拒收。
+3. **整批退回**：任一行无效（缺时间、缺条码、考位不可用……）或同一修订号内容
+   冲突，整批 `409 record_batch_rejected`，库里不留半批。**已接受的修订可原样
+   重传**：返回 `duplicates`（幂等，不新增记录）；内容不同则冲突。
+4. **旧修订迟到**：任何修订都留档；每个来源以**最高修订号**为现行记录
+   （`handover.current_records`）。
+5. **逐人对账** `GET /exam/rounds/{rid}/reconciliation`：每个确认号给出
+   `ready`、采用的 `basis`（监考/收卷各是哪条记录、第几修订）与阻塞原因。
+   可送评要求：有签到与收卷；两者时间都落在场次 `[start_at, end_at]` 内
+   （含起止时刻）；签到不晚于收卷；收卷未撤销；监考非缺席。
+6. **条码冲突**：同轮多个确认号的**现行收卷记录**出现同一条码时，涉及的卷
+   **全部**阻塞（`barcode_conflict`），即使其中一人缺签到。更正后自动恢复。
+7. **交接单** `POST /exam/rounds/{rid}/handovers`：教务按对账结果选若干答卷和
+   依据（`basis: {monitor: 修订/记录id, collection: ...}`，省略则取现行修订）
+   发起。整批必须仍可送评、依据仍有效，才生成一张 `HANDOVER-*` 单，并占用这些
+   确认号与条码（对账显示 `confirmation_in_handover` / `barcode_in_handover`，
+   其他单再用同一确认号/条码返回 `409 handover_conflict`）。
+8. **冻结内容**：交接单固定交接时的学员、考位（工位/考官/起止）、条码和两份
+   依据（记录 id + 修订号 + 时间）。
+9. **签收前差异 → 待撤回**：任何一卷的现行来源修订被替换，或其条码因其他确认号
+   的现行收卷记录而发生冲突，整单转 `pending_withdraw` 并拒绝签收。该状态是
+   **粘滞**的：后来更正恢复也不自动恢复，必须教务撤回后重新交接。
+10. **签收** `POST /exam/handovers/{hid}/sign`：只有本轮 `grading_receiver` 能
+    整单签收，生成回执 `RND-xxxx-HAND-xxxx-R1`。**签收重试返回原回执**
+    （`created:false`）。
+11. **签收后差异 → 待核查**：签收后出现同类差异时，保留原回执并标记
+    `check_required`/`check_reasons`，重试签收仍返回原回执；直到教务
+    `POST .../return` 登记整单退回，占用才释放、才能重新办理。
+12. **撤回与退回**：教务 `POST .../withdraw` 撤回未签收单（幂等）释放占用；
+    已签收单只能 `POST .../return` 登记退回（幂等），回执原样保留。
+    两者都结束后才允许用同一确认号重新发起。
+13. **请求号幂等**：发起交接必须给 `request_id`。同一轮同一请求号**原样重传
+    返回原单**（`created:false`，即使这些答卷已被该单占用）；内容不同返回
+    `409 request_conflict`。原单撤回/退回后，同一请求号可以重新发起。
+14. **并发与持久化**：上传、对账、交接、签收、撤回、退回都在 `repo.lock` 内
+    整体生效；来源记录、上传批次、交接单与新增 id 序列一并落盘，重启后未完
+    交接、重传与退回都可继续（`tests/test_handover.py` 覆盖）。
+
+### 交接 HTTP 接口
+
+| 方法 | 路径 | 角色 | 说明 |
+|---|---|---|---|
+| POST | `/exam/rounds/{rid}/records` | 本轮上传员 | 批量补传 `{"source":"monitor|collection","records":[...]}` |
+| GET | `/exam/rounds/{rid}/records` | 本轮上传员 / 教务 | 上传员只看到自己负责的来源；教务看全部 |
+| GET | `/exam/rounds/{rid}/reconciliation` | 教务 | 逐确认号对账：能否送评、采用修订、阻塞原因 |
+| POST | `/exam/rounds/{rid}/handovers` | 教务 | 发起交接 `{"request_id","items":[{"confirmation","basis"}]}` |
+| GET | `/exam/handovers` | 教务 | 交接单列表与状态计数 |
+| GET | `/exam/handovers/{hid}` | 教务 / 本轮接收人 | 单张交接单（含冻结内容与差异标记） |
+| POST | `/exam/handovers/{hid}/sign` | 本轮接收人 | 整单签收；重试返回原回执 |
+| POST | `/exam/handovers/{hid}/withdraw` | 教务 | 撤回未签收单，释放占用（幂等） |
+| POST | `/exam/handovers/{hid}/return` | 教务 | 登记整单退回，释放占用并保留回执（幂等） |
+| GET | `/exam/my/handovers` | 评分组接收人 | 与自己有关的交接单 |
+
+### 一段可复制的交接 curl
+
+`examples/handover_flow.py --serve` 会种一轮**已结束**的交卷演示轮（`RND-0002`），
+可直接体验：
+
+```bash
+# 教务对账：lin 可送评；wang/chen 同条码冲突；zhao 缺签到；wu 签到晚于收卷
+curl -s -H 'Authorization: Bearer tok-course' \
+  localhost:8000/exam/rounds/RND-0002/reconciliation
+
+# 上传员核对自己负责的来源（监考 / 收卷）
+curl -s -H 'Authorization: Bearer tok-rev-a' \
+  localhost:8000/exam/rounds/RND-0002/records
+curl -s -H 'Authorization: Bearer tok-rev-b' \
+  localhost:8000/exam/rounds/RND-0002/records
+
+# 教务按对账结果发起交接（依据省略即取现行修订）
+curl -s -X POST localhost:8000/exam/rounds/RND-0002/handovers \
+  -H 'Authorization: Bearer tok-course' -H 'Content-Type: application/json' \
+  -d '{"request_id":"REQ-001","items":[{"confirmation":"CFM-0003"}]}'
+
+# 评分组接收人查看与自己有关的交接单并整单签收
+curl -s -H 'Authorization: Bearer tok-lead-c' localhost:8000/exam/my/handovers
+curl -s -X POST localhost:8000/exam/handovers/HAND-0001/sign \
+  -H 'Authorization: Bearer tok-lead-c' -d '{}'
+
+# 撤回未签收单 / 登记整单退回（教务）
+curl -s -X POST localhost:8000/exam/handovers/HAND-0001/withdraw \
+  -H 'Authorization: Bearer tok-course' -d '{"reason":"依据变更"}'
+curl -s -X POST localhost:8000/exam/handovers/HAND-0001/return \
+  -H 'Authorization: Bearer tok-course' -d '{"reason":"材料不全"}'
+```
+
+完整剧本见 `examples/handover_flow.py`（幂等重传、同修订冲突整批退回、条码冲突、
+交接冻结与占用、请求号幂等、签收前替换→待撤回、签收后差异→待核查、重启续办）。
 
 ---
 
@@ -326,16 +446,20 @@ app/
   submissions.py 提交、公式、题页与版本
   exam.py        实操轮次：建轮校验、资格口径、报名、层级补位匹配、通知/确认、
                  取消、时间清理、资格对账、看板与学员视图
+  handover.py    交卷对账与送评交接：来源修订、上传批次、逐人对账、交接单冻结/
+                 占用、待撤回/待核查、签收、撤回、退回、请求号幂等
   persistence.py 整仓 JSON 快照（类型标签编解码、原子写、重启恢复、序列计数器）
-  exam_demo.py   多学员已发布成绩 + 演示轮次播种（server --demo 与样例 --serve 复用）
+  exam_demo.py   多学员已发布成绩 + 演示轮次（含已结束的交卷演示轮）播种
   store.py       仓储与领域对象（含 state_path/clock 挂钩）
   api.py         路由、鉴权、错误映射（http.server）；每个请求后落快照
   demo.py        点评完整演示场景（也被测试用作夹具）
   server.py      启动入口（--demo/--exam-demo/--state/--no-state/--reset）
 examples/demo_flow.py      点评完整场景
 examples/exam_flow.py      排考全流程剧本（含重启续办）与 --serve HTTP 样例
+examples/handover_flow.py  交卷对账/送评交接剧本（含重启续办）与 --serve HTTP 样例
 tests/test_rules.py        点评 47 个用例
 tests/test_exam.py         排考 51 个用例（算法对拍、HTTP、并发、重启）
+tests/test_handover.py     交接 35 个用例（整批退回、条码冲突、幂等、并发、重启、HTTP）
 ```
 
 ## 已知边界与取舍
@@ -355,4 +479,11 @@ tests/test_exam.py         排考 51 个用例（算法对拍、HTTP、并发、
   若之后又改回原文字，也不自动复活工单开单时已判冻结的评分。
 * 排考时间判定使用带时区的 ISO 时钟；测试可在 `repo.clock` 注入固定时钟，
   生产使用真实 UTC。TTL 与场次开考/结束按同一时钟判定，重启不改变通知终态。
+* **交卷对账只认“现行修订”**：每个 `(确认号, 来源)` 取最高修订号，旧修订仅留档；
+  因此晚到的旧修订不会改变送评资格，也不会让已交接的单“回溯性失效”。
+* **待撤回是粘滞状态**：签收前出现依据替换/条码冲突后，即便更正回原样也不自动
+  恢复，必须教务撤回并重新发起——这样签收时的依据一定与交接时一致。
+  签收后的同类差异不改变状态，只标记 `check_required` 并保留原回执。
+* **条码冲突按轮次全局判定**：同一轮里两个确认号现行收卷用同一条码，两者都阻塞；
+  更正任一方的收卷修订即可解除。交接单占用条码期间，其他确认号不能使用该条码送评。
 * HTTP 层是单进程 `ThreadingHTTPServer`，无 TLS、无限流，仅供演示与内网联调。

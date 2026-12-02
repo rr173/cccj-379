@@ -21,6 +21,7 @@ import tempfile
 from typing import Any
 
 from . import exam as exam_mod
+from . import handover as handover_mod
 from .identity import Span
 from .store import (Account, Adjudication, Citation, Deduction, Formula,
                      FormulaRevision, ItemDef, Page, PageVersion,
@@ -34,7 +35,9 @@ for _cls in (Span, Account, FormulaRevision, Formula, Citation, PageVersion,
              PublishResult, RecheckCase, Publication, Submission,
              exam_mod.Requirement, exam_mod.Session, exam_mod.RosterEntry,
              exam_mod.Application, exam_mod.Notice, exam_mod.Confirmation,
-             exam_mod.FillAllocation, exam_mod.FillBatch, exam_mod.ExamRound):
+             exam_mod.FillAllocation, exam_mod.FillBatch, exam_mod.ExamRound,
+             handover_mod.SourceRecord, handover_mod.RecordBatch,
+             handover_mod.HandoverItem, handover_mod.Handover):
     _REGISTRY["%s.%s" % (_cls.__module__, _cls.__name__)] = _cls
 
 
@@ -76,6 +79,7 @@ _SEQ_ATTRS = {
 _EXAM_SEQ_ATTRS = {
     "RND": "round_seq", "SES": "session_seq", "APP": "app_seq",
     "NTF": "notice_seq", "CFM": "conf_seq", "FILL": "fill_seq",
+    "REC": "record_seq", "REB": "record_batch_seq", "HAND": "handover_seq",
 }
 
 
@@ -85,7 +89,7 @@ def snapshot(repo: Repository) -> dict:
                  for name, attr in _EXAM_SEQ_ATTRS.items()})
     return {
         "format": "arch-review-exam-state",
-        "version": 1,
+        "version": 2,
         "saved_at": now(),
         "accounts": [dump(a) for a in repo.accounts.values()],
         "seqs": seqs,
@@ -96,6 +100,9 @@ def snapshot(repo: Repository) -> dict:
             "notices": [dump(n) for n in repo.exam.notices.values()],
             "confirmations": [dump(c) for c in repo.exam.confirmations.values()],
             "fill_batches": [dump(b) for b in repo.exam.fill_batches.values()],
+            "records": [dump(r) for r in repo.exam.records.values()],
+            "record_batches": [dump(b) for b in repo.exam.record_batches.values()],
+            "handovers": [dump(h) for h in repo.exam.handovers.values()],
         },
     }
 
@@ -155,4 +162,10 @@ def load_repo(path: str) -> Repository:
     repo.exam.confirmations = {c.id: c for c in confirmations}
     batches = [load(b) for b in exam_data.get("fill_batches", [])]
     repo.exam.fill_batches = {b.id: b for b in batches}
+    records = [load(r) for r in exam_data.get("records", [])]
+    repo.exam.records = {r.id: r for r in records}
+    record_batches = [load(b) for b in exam_data.get("record_batches", [])]
+    repo.exam.record_batches = {b.id: b for b in record_batches}
+    handovers = [load(h) for h in exam_data.get("handovers", [])]
+    repo.exam.handovers = {h.id: h for h in handovers}
     return repo
