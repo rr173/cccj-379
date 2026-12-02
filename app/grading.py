@@ -388,13 +388,18 @@ def publish(repo: Repository, principal: Principal, sid: str,
 
 
 def _exam_reconcile(repo: Repository) -> None:
-    """成绩/复评状态变更后，同步终止实操轮次中失去资格的申请/通知/考位。
+    """成绩/复评状态变更后，同步终止实操轮次中失去资格的申请/通知/考位，
 
-    惰性导入避免 app.exam 与本模块之间的循环导入；调用方已持有 repo.lock
-    （RLock 可重入），对账在同一把锁内完成，与并发的确认/补位串行一致。
+    并办理资格证明的强制失效（冻结依据进入复评或被替代即失效，与分数是否变化
+    无关，也不依赖核验台登记是否已确认）。
+
+    惰性导入避免 app.exam / app.cert 与本模块之间的循环导入；调用方已持有
+    repo.lock（RLock 可重入），对账在同一把锁内完成，与并发操作串行一致。
     """
     from . import exam
     exam.reconcile_all(repo)
+    from . import cert
+    cert.reconcile_basis(repo)
 
 
 def _support_message(decision: ItemDecision) -> str:

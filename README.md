@@ -8,14 +8,22 @@
 零依赖：Python 3.11+ 标准库。测试与样例都可直接运行。
 
 ```bash
-python3 -m unittest discover -s tests -v     # 133 个用例（点评 47 + 排考 51 + 交接 35）
+python3 -m unittest discover -s tests -v     # 153 个用例（点评 47 + 排考 51 + 交接 35 + 资格证明 20）
 python3 examples/demo_flow.py                # 点评完整场景，打印每一步
 python3 examples/exam_flow.py                # 实操排考全流程（含重启续办），打印每一步
 python3 examples/handover_flow.py            # 交卷对账 → 送评交接 → 签收/撤回/退回
+python3 examples/cert_flow.py                # 资格证明：自动拉起校内服务+核验台两个进程，
+                                             # 演示签发查询/复评失效/丢响应与双端重启续办（82 项断言）
 python3 -m app.server --demo --port 8000     # 载入点评+排考+交卷演示数据并起 HTTP 服务
 python3 examples/exam_flow.py --serve --port 8000   # 只载入排考演示轮并起服务
 python3 examples/handover_flow.py --serve --port 8000  # 只载入交卷演示轮并起服务
 ```
+
+资格证明是**两个独立 HTTP 进程 + 各自数据文件**的联调形态：校内服务（沿用
+`app.server` 管理成绩/复评/排考，新增 `/certs/*`）默认 8200；外部核验台
+（`python3 -m app.console_server`，独立账本）默认 8201。`examples/cert_flow.py`
+会自己拉起、杀停、重启这两个进程并演完规定剧本；手动双进程体验见下文
+“实操报考资格证明”一节。
 
 排考轮次的状态默认快照到 `data/state.json`（`--state` / `APP_STATE_FILE` 可改，
 `--no-state` 纯内存，`--reset` 重新播种）；**重启进程后自动从快照续办同一轮**。
@@ -280,6 +288,158 @@ curl -s -X POST localhost:8000/exam/handovers/HAND-0001/return \
 
 ---
 
+## 实操报考资格证明（申请签发 → 核验台登记 → 证号核验 → 失效办理）
+
+培训方向学员出具可对外查询的实操报考资格证明。校内继续用本服务管理成绩与复评；
+外部**核验台是另一个可独立重启的 HTTP 进程、持有独立数据文件**，校内服务停机时
+公众仍可按证号核验。实现位于 `app/cert.py`（校内签发/发件箱）、
+`app/console.py` + `app/console_server.py`（核验台账与 HTTP）、
+`app/cert_demo.py`（演示轮播种），剧本在 `examples/cert_flow.py`，
+测试在 `tests/test_cert.py`（20 个用例，含双真实 socket、故障丢响应、
+双端快照重启与子进程跑通示例剧本）。
+
+### 一键运行可运行示例
+
+```bash
+python3 examples/cert_flow.py            # 默认 校内 8200 / 核验台 8201，临时数据目录
+# 自动：起两个进程 → 签发 CERT-0001 并查询 → 开复评（分数不变）致失效 →
+#       重新申请 CERT-0002 → 故障注入丢一条登记响应 → 杀核验台/校内服务并各自重启
+#       → 重试幂等收敛 3 条待办 → 乱序/旧消息防御 → 校内停机后核验台独立查询
+# 退出码 0 且打印“全部断言通过”（82 项 [OK]）。
+python3 examples/cert_flow.py --keep    # 演完保留两个进程与数据目录，可继续 curl
+```
+
+手动起两个进程（各自数据，可分别 `Ctrl-C` 后用同一命令重启续办）：
+
+```bash
+# 终端 A：校内服务（载入资格证明演示轮：stu-wang / stu-lin / stu-zhao 已发布达标成绩）
+python3 -m app.server --cert-demo --port 8200 \
+  --state /tmp/cert-school.json --reset \
+  --verify-url http://127.0.0.1:8201 --console-token tok-console-ingest
+
+# 终端 B：外部核验台（独立账本）
+python3 -m app.console_server --port 8201 \
+  --state /tmp/cert-console.json --reset --ingest-token tok-console-ingest
+```
+
+### 规则与实现对照
+
+1. **以轮次+学员为单位申请**：课程组 `POST /certs/applications` 必须给
+   `request_id / round_id / student_id`。受理时直接复用排考口径
+   `exam.evaluate_entry`（当前未被替代的已发布成绩 + 无进行中复评 + 达标线），
+   不另造资格规则；不达标 → `409 not_eligible` 并带回每题明细。
+2. **固定受理依据**：受理瞬间把每名必需题项当前通过的已发布结果逐条冻结进证明
+   （`FrozenBasis`：submission/page/item、分数线、`result_id`、分数、满分、
+   发布版本与时间），之后失效联动只认这些结果 id；看板与学员视图可查冻结明细。
+3. **申请号幂等与冲突**：同一 `request_id` 且内容（轮次+学员）一致，重发返回
+   同一张证明（HTTP 200 `created:false`，追加 `application_replayed` 事件）；
+   同号改内容 → `409 request_conflict`。
+4. **同轮同生唯一受理**：同一 `(round, student)` 已存在 `invalid_reason` 为空
+   的受理记录（哪怕登记还在途）时，另一申请号 → `409 cert_exists`。
+5. **证号先分配、交付看确认**：受理即发 `CERT-####`（序号随快照持久化，重启不回退），
+   但学员 `GET /certs/my` 在核验台确认登记前返回 `cert_no:null / delivered:false`；
+   只有收到核验台登记确认（`register_confirmed`）后才交付证号。
+6. **公众最小投影**：核验台 `GET /v1/certs/{cert_no}` 无需令牌，只返回
+   `{cert_no, status: valid|invalid, round:{id,title}, issued_at}`；
+   不含学员 id、姓名、分数、结果、题页或任何账号信息。核验台进程根本不加载
+   成绩/点评模块，只读自己的账本。未知证号 → `404 cert_not_found`。
+7. **依据变动强制失效**：成绩发布/开复评/复评决定三个落库点在原有
+   `_exam_reconcile` 钩子内追加 `cert.reconcile_basis`（同一把仓储锁）：
+   冻结依据对应的结果出现 open 复评工单（`recheck_opened`）或被新结果替代
+   （`result_superseded`），证明立即转 `invalid_pending`、记录失效事由与命中明细，
+   并生成**一条**失效消息。即使复评后分数不变、即使此刻登记响应尚未收到，也照样
+   办理；复评维持原分后重新达标可申请新证，旧证号永久保留可查。
+8. **两端各记已确认状态 + 可靠发件箱**：校内 `CertState.outbox` 是 FIFO 持久消息
+   （`MSG-####` 即幂等消息号，消息体随校内 JSON 快照落盘）；`POST /certs/sync`
+   （或可选 `--cert-sync-interval` 后台线程）按序投递，传输失败/非 2xx 停在第一条
+   并保留 `pending`、记录 `attempts/last_error`，下次原样重发。核验台对每条消息按
+   `message_id` 去重并保存首次响应（响应丢失后重试拿到同一结果），证号级再去重。
+9. **乱序与旧消息防御（核验台权威）**：核验台为每个 `(round,student)` 维护单调
+   `subject_seq`：① 已 `invalid` 的证，其登记（含换消息号的重试）绝不复活，只回当前
+   状态；② 序号更旧的早先签发迟到且同主体已有更新证 → `409 stale_registration`，
+   不能顶掉较新有效证；③ 更新登记到达时旧证在本台仍 valid →
+   `409 prior_cert_still_valid`，要求先送达失效；④ 失效先到则记 tombstone，登记落地
+   即 born-invalid；⑤ 失效粘滞且幂等。收敛后每主体至多一张 valid
+   （`ConsoleLedger.consistency_check` 与测试覆盖）。
+10. **停机窗口的校内可用性与待办可视**：核验台不可用时，校内成绩/复评开关、证明
+    受理全部照常（写校内快照）；课程组 `GET /certs/board` 看到计数、每条 pending
+    消息的 `awaiting`（`console_registration_confirmation` /
+    `console_invalidation_confirmation`）、尝试次数与最后错误，以及每张证的阶段、
+    冻结依据和事件时间线。通信恢复后一次 sync 按 FIFO 排空；两端一致前待办不消失。
+11. **独立重启续办**：校内状态在 `data/state.json`（沿用整仓快照，含 certs/outbox/
+    序列）；核验台状态在自己的 JSON 账本（原子写）。两端分别杀进程、用同一数据文件
+    重启后，证号、历史、pending 消息与核验台已确认状态都在；重试/续办最终完成
+    当前应登记或失效的事项（`RestartContinuationTest` 与示例剧本第 5 幕覆盖
+    “一端已写入、另一端没收到回应”的完整路径）。
+12. **权限隔离**：申请/看板/同步/明细仅 `course`/`mock`；`GET /certs/my` 仅
+    `student` 且只返回本人记录；核验台写入与账本/故障接口用独立接入令牌
+    （`--ingest-token` / `CERT_CONSOLE_TOKEN`，默认 `tok-console-ingest`），
+    公众查询无需令牌。
+
+### 校内服务新增 HTTP 接口（`Authorization: Bearer <校内令牌>`）
+
+| 方法 | 路径 | 角色 | 说明 |
+|---|---|---|---|
+| POST | `/certs/applications` | course/mock | 申请签发 `{request_id, round_id, student_id}`；同号同内容返回原证（200 created:false），改内容 409，重复主体 409，不达标 409 |
+| GET | `/certs/board` | course/mock | 全部证明、阶段计数、pending 待办（含 awaiting/attempts/last_error）、全量发件箱（含消息体） |
+| POST | `/certs/sync` | course/mock | 投递发件箱一轮；返回 `{processed, failed, pending}`；传输失败不抛 5xx，保留待办 |
+| POST | `/certs/reconcile` | course/mock | 手动扫描冻结依据并登记失效（成绩钩子已自动调用） |
+| GET | `/certs/my` | student | 本人全部办理结果；登记确认前 `cert_no=null` |
+| GET | `/certs/{cert_no}` | course/mock | 单张证明完整明细（冻结依据、资格快照、事件、消息号） |
+
+### 核验台 HTTP 接口（独立进程，默认 8201）
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/v1/health` | 公开 | 健康检查与已登记证数 |
+| GET | `/v1/certs/{cert_no}` | 公开 | 公众核验：仅 `cert_no/status/round/issued_at` |
+| POST | `/v1/registrations` | 接入令牌 | 登记证明（消息号幂等；顺序守卫；失效证不复活） |
+| POST | `/v1/invalidations` | 接入令牌 | 登记失效（幂等粘滞；可先于登记留 tombstone） |
+| GET | `/v1/ledger` | 接入令牌 | 完整账本与按主体分组的序号/状态（联调运维） |
+| POST | `/v1/_fault` | 接入令牌 | 演示/测试故障：`{"drop_responses":N}` 让接下来 N 条写入落盘后丢响应；`{"clear":true}` 清除 |
+
+### 一段可复制的 curl（先按上面双进程起好）
+
+```bash
+H='-H Content-Type:application/json'
+A='-H Authorization:Bearer\ tok-course'
+S='-H Authorization:Bearer\ tok-stu-wang'
+V='-H Authorization:Bearer\ tok-console-ingest'
+
+# 课程组申请王同学的证明（演示轮 id 见 GET /exam/rounds，通常 RND-0001）
+curl -s -X POST localhost:8200/certs/applications $H $A -d '{
+  "request_id":"CERTREQ-WANG-001", "round_id":"RND-0001", "student_id":"stu-wang"}'
+# -> 201，cert.cert_no = CERT-0001，stage=register_pending（此时学员还看不到证号）
+
+curl -s -X POST localhost:8200/certs/sync $H $A -d '{}'     # 投递登记并确认
+curl -s localhost:8200/certs/my $S                          # 王同学拿到 CERT-0001 / valid
+curl -s localhost:8201/v1/certs/CERT-0001                   # 公众核验（无需令牌）
+# -> {"cert_no":"CERT-0001","status":"valid",
+#     "round":{"id":"RND-0001","title":"2026 秋 · 建筑设计实操资格证明演示轮"},
+#     "issued_at":"2026-12-02T11:28:27+00:00"}
+
+# 王同学题页更正 -> 课程组开复评（现有成绩接口，钩子自动把 CERT-0001 置 invalid_pending）
+curl -s -X POST localhost:8200/submissions/SUB-0001/pages/PG-0001/revisions $H \
+  -H 'Authorization: Bearer tok-stu-wang' -d '{...}'
+curl -s -X POST localhost:8200/submissions/SUB-0001/rechecks $H $A -d '{"page":"PG-0001"}'
+curl -s localhost:8200/certs/board $A                        # 看待办：CERT-0001 invalidate pending
+curl -s -X POST localhost:8200/certs/sync $H $A -d '{}'     # 失效送达核验台
+curl -s localhost:8201/v1/certs/CERT-0001                   # -> status invalid（证号仍可查）
+
+# 复评维持原分关闭后，重新申请 -> CERT-0002；旧号 CERT-0001 保留，同主体仅 CERT-0002 valid
+curl -s -X POST localhost:8200/certs/applications $H $A -d '{
+  "request_id":"CERTREQ-WANG-002", "round_id":"RND-0001", "student_id":"stu-wang"}'
+curl -s -X POST localhost:8200/certs/sync $H $A -d '{}'
+curl -s localhost:8201/v1/certs/CERT-0002                   # valid
+curl -s localhost:8201/v1/ledger $V                          # 核验台完整账本/主体守卫
+```
+
+丢响应续办的人工演练：`curl -X POST localhost:8201/v1/_fault $H $V -d '{"drop_responses":1}'`
+后再申请并 sync，首次 sync 的 `failed` 会记录连接中断而核验台已写入；再 sync 一次即靠
+消息号幂等确认。杀掉任一进程并用原 `--state` 重启，`POST /certs/sync` 继续排空待办。
+
+---
+
 ## 规则与实现对照
 
 ### 1. 公式身份：稳定 id，显示名只是别名
@@ -442,24 +602,36 @@ curl -s localhost:8000/public/submissions/SUB-0002 \
 app/
   identity.py    码点定位、规范化、稳定身份、区间相交
   validity.py    版本差异、依据锚定、逐项冻结判定
-  grading.py     评分、裁决、发布闸门、定向复评、公开/评阅视图；成绩变更后触发排考对账
+  grading.py     评分、裁决、发布闸门、定向复评、公开/评阅视图；成绩变更后触发排考对账与证明失效
   submissions.py 提交、公式、题页与版本
   exam.py        实操轮次：建轮校验、资格口径、报名、层级补位匹配、通知/确认、
                  取消、时间清理、资格对账、看板与学员视图
   handover.py    交卷对账与送评交接：来源修订、上传批次、逐人对账、交接单冻结/
                  占用、待撤回/待核查、签收、撤回、退回、请求号幂等
-  persistence.py 整仓 JSON 快照（类型标签编解码、原子写、重启恢复、序列计数器）
+  cert.py        资格证明（校内侧）：轮次+学员受理、申请号幂等/主体唯一、依据冻结、
+                 复评/替代联动失效、MSG 发件箱 FIFO 与重试泵、课程看板/学员视图
+  console.py     外部核验台账本：证号登记/失效、消息号幂等、subject_seq 顺序守卫、
+                 失效粘滞/tombstone、公众白名单投影、独立 JSON 快照
+  console_server.py  核验台独立 HTTP 进程（/v1/certs 公开查询、/v1/registrations
+                 与 /v1/invalidations 接入、/v1/ledger、/v1/_fault 丢响应故障开关）
+  cert_demo.py   资格证明演示轮：wang/lin/zhao 三名已发布达标成绩学员与剧本常量
+  persistence.py 整仓 JSON 快照（类型标签编解码、原子写、重启恢复、序列计数器；含 certs/outbox）
   exam_demo.py   多学员已发布成绩 + 演示轮次（含已结束的交卷演示轮）播种
-  store.py       仓储与领域对象（含 state_path/clock 挂钩）
-  api.py         路由、鉴权、错误映射（http.server）；每个请求后落快照
+  store.py       仓储与领域对象（含 state_path/clock 挂钩、repo.exam、repo.certs）
+  api.py         校内服务路由、鉴权、错误映射（http.server）；每个请求后落快照
   demo.py        点评完整演示场景（也被测试用作夹具）
-  server.py      启动入口（--demo/--exam-demo/--state/--no-state/--reset）
+  server.py      校内服务启动入口（--demo/--exam-demo/--cert-demo/--state/--no-state/
+                 --reset/--verify-url/--console-token/--cert-sync-interval）
 examples/demo_flow.py      点评完整场景
 examples/exam_flow.py      排考全流程剧本（含重启续办）与 --serve HTTP 样例
 examples/handover_flow.py  交卷对账/送评交接剧本（含重启续办）与 --serve HTTP 样例
+examples/cert_flow.py      资格证明两进程端到端剧本（自动拉起/重启校内服务与核验台、
+                           丢响应故障、82 项断言；--keep/--workdir/端口参数）
 tests/test_rules.py        点评 47 个用例
 tests/test_exam.py         排考 51 个用例（算法对拍、HTTP、并发、重启）
 tests/test_handover.py     交接 35 个用例（整批退回、条码冲突、幂等、并发、重启、HTTP）
+tests/test_cert.py         资格证明 20 个用例（服务规则、台账守卫、双 HTTP、丢响应重试、
+                           双端快照重启、子进程跑通 cert_flow.py）
 ```
 
 ## 已知边界与取舍
@@ -487,3 +659,15 @@ tests/test_handover.py     交接 35 个用例（整批退回、条码冲突、�
 * **条码冲突按轮次全局判定**：同一轮里两个确认号现行收卷用同一条码，两者都阻塞；
   更正任一方的收卷修订即可解除。交接单占用条码期间，其他确认号不能使用该条码送评。
 * HTTP 层是单进程 `ThreadingHTTPServer`，无 TLS、无限流，仅供演示与内网联调。
+* **资格证明的跨进程协同是“持久发件箱 + 幂等消息 + 核验台顺序守卫”**：校内侧消息
+  按 `MSG` 序号 FIFO 投递，`POST /certs/sync` 一轮遇到传输错误或 4xx 即停在第一条
+  保留待办（也可用 `--cert-sync-interval` 开后台泵）；核验台只认自己账本里已确认的
+  状态。演示用的 `/v1/_fault` 丢响应开关仅由接入令牌保护，**生产部署必须移除或加
+  更强鉴权**；默认令牌 `tok-console-ingest` 与校内演示令牌一样只适用于本机演示。
+* **核验台不持有也不访问成绩/账号数据**：登记报文里带内部 `student_id` 仅用于
+  `(轮次,学员)` 唯一性与顺序守卫，公众投影严格白名单不外露；核验台进程不导入
+  点评/排考模块。真实部署中核验台应是独立库 + 独立鉴权 + 签名/审计，本实现用两个
+  独立进程与两份 JSON 快照模拟这一边界。
+* 证明失效以“冻结的结果记录是否出现 open 复评工单 / 是否被 `superseded_by`”为准，
+  不比较新旧分数——题目明确要求即使分数不变也必须失效；复评关闭并产生替代结果后，
+  旧证保持失效，重新满足资格走新申请新证，旧证号永久保留。

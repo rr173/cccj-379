@@ -303,6 +303,9 @@ class Repository:
         # 实操考试轮次状态（延迟导入避免循环依赖）。
         from .exam import ExamState
         self.exam = ExamState()
+        # 实操报考资格证明（申请签发 / 依据冻结 / 失效联动 / 核验台发件箱）。
+        from .cert import CertState
+        self.certs = CertState()
 
     def persist(self) -> None:
         """把整个仓储（点评 + 排考）原子写入 state_path；未配置路径时无操作。"""

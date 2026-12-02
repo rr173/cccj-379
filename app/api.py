@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
-from . import exam, grading, handover, submissions
+from . import cert, exam, grading, handover, submissions
 from .errors import ApiError, bad_request, forbidden, unauthorized
 from .model import Principal
 from .store import Repository
@@ -268,6 +268,40 @@ def build_router() -> Router:
         return 200, handover.list_handovers(repo, p, body.get("round"),
                                             mine=True)
 
+    # ------------------------------------------------------------ 资格证明签发/核验协同
+
+    def cert_apply(repo, p, params, body):
+        c, created = cert.apply_cert(repo, p, body)
+        return (201 if created else 200), {
+            "created": created,
+            "cert": cert.cert_view(c),
+            "note": ("已受理并发号；证号待核验台确认登记后向学员交付"
+                     if created and not c.register_confirmed else None),
+        }
+
+    def cert_board(repo, p, params, body):
+        if p.role not in cert._COURSE_ROLES:
+            raise forbidden("只有课程组可以查看证明办理看板与待办")
+        return 200, cert.cert_board(repo)
+
+    def cert_sync(repo, p, params, body):
+        if p.role not in cert._COURSE_ROLES:
+            raise forbidden("只有课程组可以触发核验台同步")
+        return 200, cert.pump_once(repo)
+
+    def cert_reconcile(repo, p, params, body):
+        if p.role not in cert._COURSE_ROLES:
+            raise forbidden("只有课程组可以触发依据对账")
+        return 200, cert.reconcile_basis(repo)
+
+    def cert_my(repo, p, params, body):
+        return 200, cert.my_certs(repo, p)
+
+    def cert_detail(repo, p, params, body):
+        if p.role not in cert._COURSE_ROLES:
+            raise forbidden("证明明细只对课程组开放；学员请走 /certs/my")
+        return 200, cert.get_cert_detail(repo, params["cert_no"])
+
     r.add("POST", "/submissions", create_submission)
     r.add("GET", "/submissions/{sid}", get_submission)
     r.add("POST", "/submissions/{sid}/formulas", post_formula)
@@ -305,6 +339,14 @@ def build_router() -> Router:
     r.add("POST", "/exam/handovers/{hid}/withdraw", withdraw_handover)
     r.add("POST", "/exam/handovers/{hid}/return", return_handover)
     r.add("GET", "/exam/my/handovers", my_handovers)
+
+    # 实操报考资格证明：申请签发 / 看板待办 / 同步发件箱 / 学员本人结果
+    r.add("POST", "/certs/applications", cert_apply)
+    r.add("GET", "/certs/board", cert_board)
+    r.add("POST", "/certs/sync", cert_sync)
+    r.add("POST", "/certs/reconcile", cert_reconcile)
+    r.add("GET", "/certs/my", cert_my)
+    r.add("GET", "/certs/{cert_no}", cert_detail)
 
     # 简短别名路径（同一套处理器），方便不使用 /exam 前缀的调用方。
     r.add("POST", "/rounds", exam_create_round)

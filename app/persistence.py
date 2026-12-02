@@ -22,6 +22,7 @@ from typing import Any
 
 from . import exam as exam_mod
 from . import handover as handover_mod
+from . import cert as cert_mod
 from .identity import Span
 from .store import (Account, Adjudication, Citation, Deduction, Formula,
                      FormulaRevision, ItemDef, Page, PageVersion,
@@ -37,7 +38,8 @@ for _cls in (Span, Account, FormulaRevision, Formula, Citation, PageVersion,
              exam_mod.Application, exam_mod.Notice, exam_mod.Confirmation,
              exam_mod.FillAllocation, exam_mod.FillBatch, exam_mod.ExamRound,
              handover_mod.SourceRecord, handover_mod.RecordBatch,
-             handover_mod.HandoverItem, handover_mod.Handover):
+             handover_mod.HandoverItem, handover_mod.Handover,
+             cert_mod.FrozenBasis, cert_mod.Cert, cert_mod.OutboxMessage):
     _REGISTRY["%s.%s" % (_cls.__module__, _cls.__name__)] = _cls
 
 
@@ -81,15 +83,20 @@ _EXAM_SEQ_ATTRS = {
     "NTF": "notice_seq", "CFM": "conf_seq", "FILL": "fill_seq",
     "REC": "record_seq", "REB": "record_batch_seq", "HAND": "handover_seq",
 }
+_CERT_SEQ_ATTRS = {
+    "CERT": "cert_seq", "MSG": "msg_seq",
+}
 
 
 def snapshot(repo: Repository) -> dict:
     seqs = {name: getattr(repo, attr)._n for name, attr in _SEQ_ATTRS.items()}
     seqs.update({name: getattr(repo.exam, attr)._n
                  for name, attr in _EXAM_SEQ_ATTRS.items()})
+    seqs.update({name: getattr(repo.certs, attr)._n
+                 for name, attr in _CERT_SEQ_ATTRS.items()})
     return {
         "format": "arch-review-exam-state",
-        "version": 2,
+        "version": 3,
         "saved_at": now(),
         "accounts": [dump(a) for a in repo.accounts.values()],
         "seqs": seqs,
@@ -103,6 +110,12 @@ def snapshot(repo: Repository) -> dict:
             "records": [dump(r) for r in repo.exam.records.values()],
             "record_batches": [dump(b) for b in repo.exam.record_batches.values()],
             "handovers": [dump(h) for h in repo.exam.handovers.values()],
+        },
+        "certs": {
+            "certs": [dump(c) for c in repo.certs.certs.values()],
+            "outbox": [dump(m) for m in repo.certs.outbox.values()],
+            "by_request": dict(repo.certs.by_request),
+            "subject_seq": dict(repo.certs.subject_seq),
         },
     }
 
@@ -151,6 +164,8 @@ def load_repo(path: str) -> Repository:
             getattr(repo, _SEQ_ATTRS[name]).restore(int(n))
         elif name in _EXAM_SEQ_ATTRS:
             getattr(repo.exam, _EXAM_SEQ_ATTRS[name]).restore(int(n))
+        elif name in _CERT_SEQ_ATTRS:
+            getattr(repo.certs, _CERT_SEQ_ATTRS[name]).restore(int(n))
     exam_data = data.get("exam", {})
     rounds = [load(r) for r in exam_data.get("rounds", [])]
     repo.exam.rounds = {r.id: r for r in rounds}
@@ -168,4 +183,12 @@ def load_repo(path: str) -> Repository:
     repo.exam.record_batches = {b.id: b for b in record_batches}
     handovers = [load(h) for h in exam_data.get("handovers", [])]
     repo.exam.handovers = {h.id: h for h in handovers}
+    cert_data = data.get("certs", {})
+    certs = [load(c) for c in cert_data.get("certs", [])]
+    repo.certs.certs = {c.cert_no: c for c in certs}
+    messages = [load(m) for m in cert_data.get("outbox", [])]
+    repo.certs.outbox = {m.id: m for m in messages}
+    repo.certs.by_request = dict(cert_data.get("by_request", {}))
+    repo.certs.subject_seq = {k: int(v)
+                               for k, v in cert_data.get("subject_seq", {}).items()}
     return repo
